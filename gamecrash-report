@@ -1,0 +1,412 @@
+#!/usr/bin/env python3
+"""
+gamecrash-report — after a hard crash and reboot, assemble everything
+useful into a single markdown report (and optional tar.gz bundle).
+
+Sources:
+  - /var/log/gamecrash/*.log         (bpftrace trigger dumps, survive reboot)
+  - /sys/fs/pstore/*                 (kernel last-words across reboot, NVRAM)
+  - journalctl -k -b -1              (previous boot kernel log)
+  - dmesg (current boot)             (current state)
+  - /var/log/atop/atop_*             (binary system snapshots, replayed)
+  - ~/mangohud, ~/.config/MangoHud   (per-frame game telemetry CSVs)
+  - lscpu, lspci, sensors, free, ... (system identity at report time)
+
+Security:
+  - Must be run as root (pstore is root-only readable).
+  - Default output goes to /var/log/gamecrash/reports/ — a root-owned
+    0700 directory. Does NOT default to /tmp (avoids symlink attacks).
+  - Temp dirs (for staging the bundle) use tempfile.mkdtemp() inside
+    the secure parent dir.
+  - All file writes use atomic mkstemp+rename via secure_write_atomic.
+"""
+
+import argparse
+import datetime
+import glob
+import os
+import pwd
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+DUMP_DIR    = Path("/var/log/gamecrash")
+REPORTS_DIR = DUMP_DIR / "reports"
+LIVE_RING   = Path("/run/gamecrash/live.log")
+PSTORE      = Path("/sys/fs/pstore")
+
+
+def run(cmd, timeout=10):
+    """WHAT: run a command (a list — never a shell string) and return combined
+    stdout+stderr, or a "(failed: …)" marker.
+    WHY: argv-list execution is a hard security boundary — there's no shell to
+    interpret metacharacters, so nothing in a filename or log line can become a
+    command. The TypeError guard makes that contract impossible to violate by
+    accident. Failures are swallowed into the text so one missing tool never
+    aborts the whole report."""
+    if not isinstance(cmd, list):
+        raise TypeError("run() requires a list, never a shell string")
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return (r.stdout or "") + (r.stderr or "")
+    except Exception as e:
+        return f"(failed: {e})"
+
+
+def run_pipeline(*cmds, timeout=15):
+    """WHAT: run cmd1 | cmd2 | … (each a list) and return the final stdout.
+    WHY: lets us do grep/tail-style filtering without ever invoking `bash -c`,
+    which would reintroduce shell-injection risk for the same reason run() avoids
+    it. Wires the pipes by hand and kills the whole chain on any error."""
+    procs = []
+    prev_stdout = None
+    try:
+        for i, cmd in enumerate(cmds):
+            is_last = i == len(cmds) - 1
+            p = subprocess.Popen(
+                cmd,
+                stdin=prev_stdout,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            if prev_stdout is not None:
+                prev_stdout.close()
+            prev_stdout = p.stdout
+            procs.append(p)
+        out, _ = procs[-1].communicate(timeout=timeout)
+        for p in procs[:-1]:
+            p.wait(timeout=2)
+        return out or ""
+    except Exception as e:
+        for p in procs:
+            try: p.kill()
+            except Exception: pass
+        return f"(pipeline failed: {e})"
+
+
+def section(title, body):
+    """WHAT: format one markdown section with the body in a fenced code block.
+    WHY: every collected artifact is raw command/log text, so wrapping it in ```
+    fences keeps it monospaced and stops stray characters from being interpreted
+    as markdown. Empty bodies render as '(empty)' so the report stays uniform."""
+    body = (body or "").strip() or "(empty)"
+    return f"\n## {title}\n\n```\n{body}\n```\n"
+
+
+def secure_write_atomic(path: Path, content: str, mode: int = 0o600):
+    """WHAT: atomically write `content` to `path` at `mode` (temp + rename).
+    WHY: same contract as the collector's copy — a report can embed sensitive
+    system state, so it's created 0600 before any data is written and linked
+    into place atomically, never half-written and never briefly world-readable."""
+    parent = path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix=".gc-", suffix=".tmp")
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w") as f:
+            f.write(content)
+        os.rename(tmp, path)
+    except Exception:
+        try: os.unlink(tmp)
+        except OSError: pass
+        raise
+
+
+def verify_or_create_reports_dir():
+    """Ensure /var/log/gamecrash/reports exists with safe perms. If it
+    exists but is unsafe, refuse — don't auto-fix, the operator should see."""
+    REPORTS_DIR.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.mkdir(REPORTS_DIR, 0o700)
+    except FileExistsError:
+        pass
+    st = os.lstat(REPORTS_DIR)
+    if not stat.S_ISDIR(st.st_mode):
+        sys.exit(f"FATAL: {REPORTS_DIR} is not a directory")
+    if st.st_uid != 0:
+        sys.exit(f"FATAL: {REPORTS_DIR} not owned by root (uid={st.st_uid})")
+    if st.st_mode & 0o077:
+        sys.exit(f"FATAL: {REPORTS_DIR} accessible to non-root "
+                 f"(mode={oct(st.st_mode & 0o7777)})")
+
+
+def find_user_home():
+    """WHAT: best-effort path to the human user's home directory.
+    WHY: per-frame game telemetry (MangoHud CSVs) lives under the user's home,
+    but this tool runs as root. We prefer $SUDO_USER (who actually invoked
+    sudo); failing that, the most-recently-modified /home/* as a heuristic for
+    the active account."""
+    if os.environ.get("SUDO_USER"):
+        try:
+            return pwd.getpwnam(os.environ["SUDO_USER"]).pw_dir
+        except KeyError:
+            pass
+    homes = sorted(
+        glob.glob("/home/*"),
+        key=lambda p: os.stat(p).st_mtime if os.path.exists(p) else 0,
+        reverse=True,
+    )
+    return homes[0] if homes else None
+
+
+def collect_pstore():
+    """WHAT: dump the contents of /sys/fs/pstore.
+    WHY: pstore is the kernel's persistent store (backed by NVRAM/ERST) where a
+    panic's final oops survives a reboot. Its presence vs absence is the single
+    fastest panic-vs-hang discriminator: files here mean the kernel died and
+    left a note; empty means it was a hang/freeze, not an oops."""
+    if not PSTORE.exists():
+        return "(pstore not mounted; see /sys/fs/pstore)"
+    files = sorted(PSTORE.glob("*"))
+    if not files:
+        return "(no pstore files — no crash recorded across reboot, or pstore not enabled in kernel)"
+    parts = []
+    for pf in files:
+        try:
+            parts.append(f"--- {pf.name} ---\n{pf.read_text(errors='replace')}")
+        except OSError as e:
+            parts.append(f"--- {pf.name} (unreadable: {e}) ---")
+    return "\n\n".join(parts)
+
+
+def collect_triggers():
+    """WHAT: return (all_trigger_files, text_of_last_5) from the dump dir.
+    WHY: the dump files are the heart of the evidence. We embed only the last 5
+    in full (truncating any over 8 KB to head+tail) so the report stays readable
+    while the bundle keeps them all. Symlinks are skipped defensively — a dump
+    file should never be a link, and following one could read an attacker's
+    target."""
+    if not DUMP_DIR.exists():
+        return [], ""
+    files = sorted([
+        f for f in DUMP_DIR.glob("*.log")
+        if not f.is_symlink()  # skip any symlinks defensively
+    ])
+    if not files:
+        return [], "(no trigger dumps yet)"
+    recent = files[-5:]
+    parts = []
+    for tf in recent:
+        try:
+            content = tf.read_text(errors="replace")
+            if len(content) > 8000:
+                content = content[:4000] + "\n\n... [truncated] ...\n\n" + content[-4000:]
+            parts.append(f"--- {tf.name} ---\n{content}")
+        except OSError as e:
+            parts.append(f"--- {tf.name} (unreadable: {e}) ---")
+    return files, "\n\n".join(parts)
+
+
+def collect_trigger_summary(trigger_files):
+    """WHAT: pull just the '!!' trigger lines out of the recent dumps.
+    WHY: a one-glance timeline of what actually fired and when, without wading
+    through full ring buffers — the fastest way to see whether anything
+    noteworthy (a GPU/DRM/OOM event) preceded the crash vs only routine noise."""
+    if not trigger_files:
+        return ""
+    lines = []
+    for tf in trigger_files[-20:]:
+        try:
+            for ln in tf.read_text(errors="replace").splitlines():
+                if ln.startswith("!!"):
+                    lines.append(f"{tf.name}: {ln}")
+        except OSError:
+            continue
+    return "\n".join(lines[-100:]) or "(no !! lines found in recent dumps)"
+
+
+def collect_mangohud(home):
+    """WHAT: tail of the most recent MangoHud per-frame CSV, if any.
+    WHY: MangoHud logs frametimes/FPS per frame, so its final rows show whether
+    the game was hitching or had simply stopped rendering in the seconds before
+    a freeze — game-engine-level context the kernel and GPU counters don't give."""
+    if not home:
+        return ""
+    candidates = []
+    for d in [Path(home) / "mangohud",
+              Path(home) / ".config" / "MangoHud"]:
+        if d.exists():
+            candidates.extend(p for p in d.glob("*.csv") if not p.is_symlink())
+    if not candidates:
+        return ""
+    latest = max(candidates, key=lambda p: p.stat().st_mtime)
+    try:
+        content = latest.read_text(errors="replace")
+        tail = "\n".join(content.splitlines()[-50:])
+        return f"file: {latest}\n\n{tail}"
+    except OSError as e:
+        return f"(unreadable: {e})"
+
+
+def collect_atop():
+    """WHAT: replay the newest atop binary log into a text tail.
+    WHY: atop records full system snapshots (per-process CPU/MEM/DSK) on an
+    interval to a binary file that survives reboot, so it can reconstruct what
+    every process was doing right up to the crash — coverage that complements
+    our ring. Replayed via a real pipeline, never `bash -c`."""
+    logs = sorted(p for p in glob.glob("/var/log/atop/atop_*")
+                  if not os.path.islink(p))
+    if not logs:
+        return ""
+    latest = logs[-1]
+    # Use a proper pipeline — no `bash -c` interpolation.
+    out = run_pipeline(
+        ["atop", "-r", latest, "-P", "CPU,MEM,DSK,PRC"],
+        ["tail", "-200"],
+    )
+    return f"file: {latest}\n\n{out}"
+
+
+def main():
+    """WHAT: assemble the full markdown report (and optional tar.gz bundle) from
+    every source — triggers, pstore, previous-boot kernel log, dmesg, atop,
+    MangoHud, and system identity — then write it 0600 to the reports dir.
+    WHY: this is the 'one file to hand someone' deliverable. It leads with the
+    highest-signal sections (trigger summary, pstore, GPU/OOM greps of the
+    previous boot) so the likely cause is near the top, and the --bundle option
+    packages the raw artifacts for sharing. Note: gamecrash-evaluate is the
+    newer, more opinionated analyzer (it reasons about silent hangs and captures
+    live state); this report is the broad, kitchen-sink archive."""
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default=None,
+                    help="output markdown path "
+                         "(default: /var/log/gamecrash/reports/...)")
+    ap.add_argument("--bundle", action="store_true",
+                    help="also produce a tar.gz with all raw files")
+    args = ap.parse_args()
+
+    if os.geteuid() != 0:
+        print("Warning: not running as root; pstore and previous-boot "
+              "journal will be inaccessible.", file=sys.stderr)
+
+    verify_or_create_reports_dir()
+
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    out_path = Path(args.out) if args.out else REPORTS_DIR / f"gamecrash-report-{ts}.md"
+
+    home = find_user_home()
+    trigger_files, trigger_dumps = collect_triggers()
+
+    parts = []
+    parts.append(f"# Gamecrash report — {ts}\n")
+    parts.append(f"_Generated: {datetime.datetime.now().isoformat()}_\n")
+
+    parts.append(section("Trigger summary (recent !! events)",
+                         collect_trigger_summary(trigger_files)))
+    parts.append(section("pstore — kernel last-words across reboot",
+                         collect_pstore()))
+
+    parts.append(section(
+        "GPU errors / NVRM Xid / amdgpu / drm (previous boot)",
+        run_pipeline(
+            ["journalctl", "-k", "-b", "-1", "--no-pager"],
+            ["grep", "-iE", "NVRM:|amdgpu|gpu hang|gpu reset|drm:|nouveau|i915"],
+            ["tail", "-100"],
+        )))
+
+    parts.append(section(
+        "OOM / memory events (previous boot)",
+        run_pipeline(
+            ["journalctl", "-k", "-b", "-1", "--no-pager"],
+            ["grep", "-iE", "oom-kill|out of memory|killed process|page allocation failure"],
+            ["tail", "-50"],
+        )))
+
+    prev_kern = run(["journalctl", "-k", "-b", "-1", "--no-pager"], timeout=20)
+    parts.append(section(
+        "Previous boot kernel log (last 500 lines)",
+        "\n".join(prev_kern.splitlines()[-500:])))
+
+    parts.append(section(
+        f"bpftrace trigger dumps (showing last 5 of {len(trigger_files)})",
+        trigger_dumps))
+
+    if LIVE_RING.exists() and not LIVE_RING.is_symlink():
+        try:
+            content = LIVE_RING.read_text(errors="replace")
+            tail = "\n".join(content.splitlines()[-300:])
+            parts.append(section("Live bpftrace ring (current session tail)", tail))
+        except OSError as e:
+            parts.append(section("Live bpftrace ring", f"unreadable: {e}"))
+
+    parts.append(section(
+        "dmesg (current boot, last 200 lines)",
+        "\n".join(run(["dmesg", "-T", "--ctime"]).splitlines()[-200:])))
+
+    atop = collect_atop()
+    if atop:
+        parts.append(section("atop snapshot (replayed from binary log)", atop))
+
+    mh = collect_mangohud(home)
+    if mh:
+        parts.append(section("MangoHud log tail", mh))
+
+    parts.append(section("uname", run(["uname", "-a"])))
+    parts.append(section("kernel cmdline", run(["cat", "/proc/cmdline"])))
+    parts.append(section("CPU", run(["lscpu"])))
+    parts.append(section(
+        "GPU (lspci)",
+        run_pipeline(
+            ["lspci", "-k"],
+            ["grep", "-A3", "-E", "VGA|3D|Display"],
+        )))
+    parts.append(section(
+        "Mesa / GL",
+        run_pipeline(
+            ["glxinfo", "-B"],
+            ["head", "-30"],
+        ) or "(glxinfo not installed — apt install mesa-utils)"))
+    parts.append(section("Memory", run(["free", "-h"])))
+    parts.append(section("Sensors (now)", run(["sensors"])))
+    parts.append(section(
+        "Loaded GPU/DRM modules",
+        run_pipeline(
+            ["lsmod"],
+            ["grep", "-E", "amdgpu|nvidia|i915|nouveau|drm"],
+        )))
+
+    report_content = "\n".join(parts)
+    secure_write_atomic(out_path, report_content, mode=0o600)
+    print(f"Report written: {out_path}")
+
+    if args.bundle:
+        bundle_path = out_path.with_suffix(".tar.gz")
+        # Stage in a securely-created temp dir inside our root-owned parent
+        stage = Path(tempfile.mkdtemp(dir=REPORTS_DIR, prefix=".bundle-"))
+        try:
+            shutil.copy(out_path, stage / out_path.name)
+
+            if DUMP_DIR.exists():
+                dumps_stage = stage / "gamecrash-dumps"
+                dumps_stage.mkdir(mode=0o700)
+                for tf in DUMP_DIR.glob("*.log"):
+                    if not tf.is_symlink():
+                        shutil.copy(tf, dumps_stage / tf.name)
+
+            if PSTORE.exists():
+                pstore_stage = stage / "pstore"
+                pstore_stage.mkdir(mode=0o700)
+                for pf in PSTORE.glob("*"):
+                    try:
+                        if not pf.is_symlink():
+                            shutil.copy(pf, pstore_stage / pf.name)
+                    except OSError:
+                        pass
+
+            (stage / f"journal-prevboot-{ts}.txt").write_text(prev_kern)
+
+            with tarfile.open(bundle_path, "w:gz") as tar:
+                tar.add(stage, arcname=f"gamecrash-report-{ts}")
+            os.chmod(bundle_path, 0o600)
+            print(f"Bundle:         {bundle_path}")
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

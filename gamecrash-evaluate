@@ -1,0 +1,433 @@
+#!/usr/bin/env bash
+#
+# gamecrash-evaluate — pull everything needed to diagnose a gaming lockup and
+# tell you what each piece means. Encodes the playbook we built diagnosing a
+# silent nvidia-drm render hang.
+#
+# ============================ THE PLAYBOOK ============================
+# A hard lockup while gaming is almost always one of these shapes. This tool
+# gathers the evidence to tell them apart:
+#
+#   1. KERNEL PANIC          -> pstore has files; -b -1 ends abruptly mid-oops.
+#   2. GPU FAULT (logged)    -> dmesg/journal shows an NVRM Xid, a DRM
+#                               "Flip event timeout", or a GPU reset.
+#   3. SILENT RENDER HANG    -> NOTHING in the kernel log near the freeze, yet
+#                               the GPU dropped to an idle P-state (single-digit
+#                               watts, 0% util) while the game still held GBs of
+#                               VRAM. The deadlock is in USERSPACE (game render
+#                               thread / NVIDIA userspace driver / compositor).
+#                               Confirmed by: kernel still alive (SysRq sync
+#                               works), no Xid, no stall watchdog.
+#   4. THERMAL / POWER / OOM -> GPU temp near throttle, power excursion, or an
+#                               OOM kill in the log. (Rule out fast with nvsmi.)
+#
+# WHICH DUMP IS THE CRASH? The last periodic dump written BEFORE the reboot.
+# This tool finds it automatically (last *.log older than the current boot).
+# As corroboration: the locked-up boot's dumps share a large, saturated size
+# (~full ring) while post-reboot dumps are small and growing.
+#
+# THE TRAP: a dump's embedded `dmesg` is a snapshot frozen at dump time. If the
+# freeze happened after the last dump, the dump's dmesg is STALE and misses the
+# error. That window survives only in persistent journald (`journalctl -b -1`),
+# which this tool pulls for exactly the post-dump gap.
+#
+# ============================== USAGE ================================
+#   sudo gamecrash-evaluate              # post-mortem of the most recent crash
+#   sudo gamecrash-evaluate --last       # just identify + summarize the crash dump
+#   sudo gamecrash-evaluate --list       # boots + dump inventory (size boundary)
+#   sudo gamecrash-evaluate --live       # capture an ONGOING hang (run over SSH!)
+#   sudo gamecrash-evaluate --live "Warhammer"   # narrow live capture to a name
+#        gamecrash-evaluate -h
+#
+# Options: -o DIR  output directory (default /var/log/gamecrash/eval-<ts>)
+#          --boot N  target the Nth-previous boot for post-mortem (default 1)
+#
+# NEXT TIME IT HANGS, do this first (the kernel is usually still alive):
+#   * SSH in from another machine and run:  sudo gamecrash-evaluate --live
+#   * Enable full SysRq so task stacks can be dumped to the log:
+#       echo "kernel.sysrq=1" | sudo tee /etc/sysctl.d/99-sysrq.conf && sudo sysctl --system
+# =====================================================================
+
+set -u
+
+LOG_DIR="${GAMECRASH_LOG_DIR:-/var/log/gamecrash}"
+CRASH_DIR="$LOG_DIR/crashes"   # rescued pre-reboot snapshots (survive rotation)
+MODE="postmortem"
+OUT=""
+BOOT_N=1
+LIVE_FILTER=""
+
+# ---- process patterns (mirror the collector; override via same env vars) ----
+DEFAULT_GAME='\.exe|wine|proton|pressure-vessel|SteamLaunch|steamapps|gamescope'
+DEFAULT_COMP='cosmic-comp|cosmic-session|gnome-shell|kwin|sway|Hyprland|mutter|Xorg|Xwayland|weston|wayfire'
+GAME_RE="${GAMECRASH_GAME_PATTERNS:-$DEFAULT_GAME}";  GAME_RE="${GAME_RE//,/|}"
+COMP_RE="${GAMECRASH_COMPOSITOR_PATTERNS:-$DEFAULT_COMP}"; COMP_RE="${COMP_RE//,/|}"
+SELF_RE='gamecrash|bpftrace|journalctl|nvidia-smi'
+
+c_hdr=$'\033[1;36m'; c_warn=$'\033[1;33m'; c_ok=$'\033[1;32m'; c_off=$'\033[0m'
+[ -t 1 ] || { c_hdr=""; c_warn=""; c_ok=""; c_off=""; }
+
+usage() { sed -n '2,/^set -u/p' "$0" | sed 's/^# \{0,1\}//; s/^#$//' | head -n -1; }
+
+# --------------------------- arg parsing ---------------------------
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --live)     MODE="live"; [ "${2:-}" ] && [ "${2:0:1}" != "-" ] && { LIVE_FILTER="$2"; shift; } ;;
+        --last)     MODE="last" ;;
+        --list)     MODE="list" ;;
+        --boot)     BOOT_N="${2:?--boot needs a number}"; shift ;;
+        -o)         OUT="${2:?-o needs a dir}"; shift ;;
+        -h|--help)  usage; exit 0 ;;
+        *) echo "unknown arg: $1 (try -h)" >&2; exit 2 ;;
+    esac
+    shift
+done
+
+# --------------------------- privilege ---------------------------
+if [ "$(id -u)" -ne 0 ]; then
+    echo "${c_warn}This needs root to read dumps (0600), pstore, and the prior-boot journal — re-running with sudo.${c_off}" >&2
+    exec sudo -E "$0" \
+        $( [ "$MODE" = live ] && echo --live "$LIVE_FILTER" ) \
+        $( [ "$MODE" = last ] && echo --last ) \
+        $( [ "$MODE" = list ] && echo --list ) \
+        $( [ -n "$OUT" ] && echo -o "$OUT" ) \
+        --boot "$BOOT_N"
+fi
+
+have() { command -v "$1" >/dev/null 2>&1; }   # is a tool installed?
+hr()   { printf '%s\n' "------------------------------------------------------------"; }
+section() { printf '\n%s=== %s ===%s\n' "$c_hdr" "$1" "$c_off"; }
+
+# Output dir
+ts="$(date +%Y%m%d-%H%M%S)"
+[ -n "$OUT" ] || OUT="${LOG_DIR}/eval-${ts}"
+mkdir -p "$OUT" 2>/dev/null || { echo "cannot create $OUT" >&2; exit 1; }
+REPORT="${OUT}/gamecrash-eval-${ts}.txt"
+
+# =====================================================================
+# helpers shared by modes
+# =====================================================================
+# find_pids <regex>
+#   WHAT: print pids whose comm+cmdline matches <regex> (and isn't our own tools).
+#   WHY: the bash twin of the collector's _match_pids — same kernel-thread skip
+#   (empty cmdline) so we never flag a kworker/oom_reaper as the stuck game, and
+#   same self-exclude so the tool never reports itself.
+find_pids() {  # $1 = regex
+    local re="$1" pid comm cmd hay
+    for pid in /proc/[0-9]*; do
+        pid=${pid#/proc/}
+        [ -r "/proc/$pid/comm" ] || continue
+        comm=$(tr -d '\0' <"/proc/$pid/comm" 2>/dev/null)
+        cmd=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)
+        [ -n "${cmd// /}" ] || continue   # skip kernel threads (no cmdline)
+        hay="$comm $cmd"
+        printf '%s' "$hay" | grep -Eqi "$SELF_RE" && continue
+        printf '%s' "$hay" | grep -Eqi "$re" && echo "$pid"
+    done
+}
+
+# capture_pid <pid>
+#   WHAT: print a process's status summary, cmdline, and per-thread wchan + top
+#   stack frames (capped at 64 threads).
+#   WHY: this is the live-hang payload — wchan names what each thread is blocked
+#   on right now (dma_fence_wait* = GPU wait, futex_wait = an internal mutex
+#   deadlock). Grabbing it over SSH mid-freeze gets the evidence a reboot erases.
+capture_pid() {  # $1 = pid ; dumps per-thread wchan + top stack frames
+    local pid="$1" tid n=0 tc wc
+    [ -d "/proc/$pid" ] || { echo "(pid $pid is gone)"; return; }
+    echo "--- pid $pid ($(tr -d '\0' <"/proc/$pid/comm" 2>/dev/null)) ---"
+    grep -E '^(State|Threads|VmRSS|voluntary_ctxt|nonvoluntary_ctxt)' \
+        "/proc/$pid/status" 2>/dev/null
+    echo "cmdline: $(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | cut -c1-300)"
+    for tid in /proc/"$pid"/task/*; do
+        [ -d "$tid" ] || continue
+        tid=${tid##*/}
+        n=$((n+1)); [ "$n" -gt 64 ] && { echo "  ...(more than 64 threads)"; break; }
+        tc=$(tr -d '\0' <"/proc/$pid/task/$tid/comm" 2>/dev/null)
+        wc=$(cat "/proc/$pid/task/$tid/wchan" 2>/dev/null)
+        printf '  [%s] %-16.16s wchan=%s\n' "$tid" "$tc" "$wc"
+        sed 's/^/      /' "/proc/$pid/task/$tid/stack" 2>/dev/null | head -6
+    done
+}
+
+gpu_identity() {
+    # WHAT: print kernel, NVIDIA driver, GPU model/VBIOS, and current state.
+    # WHY: the first thing anyone helping will ask for. Pinning the exact driver
+    # build matters because GPU hangs are often fixed (or caused) by a specific
+    # driver version — and it's the lever we recommend changing first.
+    section "GPU / driver / kernel identity"
+    echo "kernel: $(uname -r)    booted: $(uptime -s 2>/dev/null)"
+    [ -r /proc/driver/nvidia/version ] && cat /proc/driver/nvidia/version
+    if have nvidia-smi; then
+        nvidia-smi --query-gpu=name,driver_version,vbios_version,pstate,temperature.gpu,power.draw,memory.used,memory.total \
+                   --format=csv 2>/dev/null
+    fi
+    have glxinfo && glxinfo 2>/dev/null | grep -E "OpenGL renderer|OpenGL version" || \
+        echo "(glxinfo not installed: sudo apt install mesa-utils)"
+}
+
+# =====================================================================
+# MODE: list
+# WHAT: show boot history and the dump inventory.
+# WHY: orients you before a deep dive — which boot crashed, and (via the size
+# tip) where the reboot boundary falls in the dump directory.
+# =====================================================================
+if [ "$MODE" = list ]; then
+    section "boots (most recent last)"
+    journalctl --list-boots 2>/dev/null | tail -8 || echo "(journalctl unavailable)"
+    section "dump inventory (newest first)"
+    echo "Tip: the locked-up boot's dumps are large/uniform (saturated ring);"
+    echo "post-reboot dumps are small and growing. The boundary marks the reboot."
+    ls -lt "$LOG_DIR"/*.log 2>/dev/null | head -40 || echo "(no dumps in $LOG_DIR)"
+    exit 0
+fi
+
+# =====================================================================
+# MODE: live  — capture an ongoing hang (kernel usually still alive)
+# WHAT: snapshot the live volatile state — suspect thread stacks/wchan, full
+#   nvidia-smi -q, a SysRq task dump if enabled, and recent dmesg/PSI.
+# WHY: a silent hang leaves the kernel alive but logs nothing, so the ONLY place
+#   the cause exists is in the running processes right now. This is meant to be
+#   run over SSH from another machine while the screen is frozen — the single
+#   highest-value action for catching the culprit, and the gap the June 5
+#   post-mortem couldn't fill because the box had already rebooted.
+# =====================================================================
+if [ "$MODE" = live ]; then
+    re="$GAME_RE|$COMP_RE"
+    [ -n "$LIVE_FILTER" ] && re="$LIVE_FILTER"
+    {
+        echo "gamecrash-evaluate --live   $(date -Is)"
+        echo "host: $(uname -a)"
+        gpu_identity
+
+        section "nvidia-smi -q (full: engines, per-process mem, throttle reasons)"
+        have nvidia-smi && nvidia-smi -q 2>/dev/null || echo "(nvidia-smi unavailable)"
+
+        section "suspect processes (game + compositor): per-thread wchan + stacks"
+        echo "match: $re"
+        mapfile -t PIDS < <(find_pids "$re" | sort -un)
+        if [ "${#PIDS[@]}" -eq 0 ]; then
+            echo "(no matching process — set GAMECRASH_GAME_PATTERNS or pass --live <name>)"
+        else
+            for p in "${PIDS[@]}"; do capture_pid "$p"; echo; done
+        fi
+
+        section "kernel SysRq task dump (show-blocked + show-all)"
+        sysrq=$(cat /proc/sys/kernel/sysrq 2>/dev/null || echo 0)
+        allowed=0
+        if [ "$sysrq" = "1" ]; then allowed=1
+        elif [ "$sysrq" -gt 0 ] 2>/dev/null && (( (sysrq & 8) != 0 )); then allowed=1; fi
+        if [ -w /proc/sysrq-trigger ] && [ "$allowed" -eq 1 ]; then
+            echo "firing SysRq+W (blocked tasks) and SysRq+T (all tasks) into the kernel log..."
+            echo w > /proc/sysrq-trigger 2>/dev/null
+            echo t > /proc/sysrq-trigger 2>/dev/null
+            sleep 1
+            journalctl -k -b 0 -n 600 --no-pager 2>/dev/null | tail -400
+        else
+            echo "${c_warn}SysRq dump skipped (kernel.sysrq=$sysrq).${c_off}"
+            echo "Enable it for next time: echo kernel.sysrq=1 | sudo tee /etc/sysctl.d/99-sysrq.conf && sudo sysctl --system"
+        fi
+
+        section "dmesg (tail) / pressure / loadavg"
+        (dmesg -T 2>/dev/null || dmesg) | tail -120
+        echo; echo "loadavg: $(cat /proc/loadavg 2>/dev/null)"
+        for r in cpu memory io; do echo "$r: $(cat /proc/pressure/$r 2>/dev/null | tr '\n' ' ')"; done
+    } | tee "$REPORT"
+
+    ( cd "$(dirname "$OUT")" && tar czf "${OUT}.tar.gz" "$(basename "$OUT")" 2>/dev/null )
+    echo
+    echo "${c_ok}Live capture saved:${c_off} $REPORT"
+    echo "Bundle: ${OUT}.tar.gz"
+    echo "KEY FIELD: wchan on the game's threads. dma_fence_wait* / nvKms / drm = GPU/display wait;"
+    echo "futex_wait between your own threads = an app/driver mutex deadlock."
+    exit 0
+fi
+
+# =====================================================================
+# MODE: postmortem / last  — analyze the most recent crash
+# WHAT: find the crash dump (rescued snapshot first, else newest pre-boot dump),
+#   then walk it: the P-state story, trigger triage, the stale-dmesg / silent-
+#   hang check, the prior-boot journal for the post-dump gap, and identity.
+# WHY: turns the raw dump into a verdict and tells you which lever to pull. The
+#   logic encodes the exact reasoning chain from the original investigation so
+#   "whoever uses it" reaches the same conclusion without re-deriving it.
+# =====================================================================
+boot_epoch=$(date -d "$(uptime -s)" +%s 2>/dev/null || echo 0)
+
+# crash dump: first prefer a rescued, protected snapshot (crashes/preboot-*.log),
+# which survives rotation and keeps its original capture time in-band. Named
+# preboot-<original-ts>-<reason>.log, so newest-by-name is the latest crash.
+crash=""; crash_mtime=0; crash_rescued=0
+if [ -d "$CRASH_DIR" ]; then
+    rescued=$(ls -1 "$CRASH_DIR"/preboot-*.log 2>/dev/null | sort | tail -1)
+    if [ -n "$rescued" ]; then
+        crash="$rescued"; crash_mtime=$(stat -c %Y "$rescued" 2>/dev/null || echo 0)
+        crash_rescued=1
+    fi
+fi
+# Otherwise, the newest LOG_DIR dump strictly older than the current boot.
+if [ -z "$crash" ] && [ -d "$LOG_DIR" ]; then
+    while IFS= read -r f; do
+        m=$(stat -c %Y "$f" 2>/dev/null) || continue
+        if [ "$m" -lt "$boot_epoch" ] && [ "$m" -gt "$crash_mtime" ]; then
+            crash="$f"; crash_mtime="$m"
+        fi
+    done < <(find "$LOG_DIR" -maxdepth 1 -name '*.log' 2>/dev/null)
+fi
+
+{
+echo "gamecrash-evaluate (post-mortem)   generated $(date -Is)"
+echo "log dir: $LOG_DIR    current boot: $(date -d @"$boot_epoch" 2>/dev/null)"
+
+section "reboot history"
+journalctl --list-boots 2>/dev/null | tail -6 || echo "(unavailable)"
+
+section "pstore (kernel panic survives here; EMPTY == not a panic, it was a hang)"
+if ls -A /sys/fs/pstore 2>/dev/null | grep -q .; then
+    ls -l /sys/fs/pstore 2>/dev/null
+    echo "${c_warn}pstore has content -> likely a KERNEL PANIC. Inspect the files above.${c_off}"
+else
+    echo "empty -> not a panic. A freeze/hang, not an oops."
+fi
+
+if [ -z "$crash" ]; then
+    section "crash dump"
+    echo "No crash dump found: nothing rescued in $CRASH_DIR, and no dump in"
+    echo "$LOG_DIR predates the current boot."
+    echo
+    echo "Most likely the periodic dumps from the crash boot were already rotated"
+    echo "out (periodics every few minutes vs a finite cap). This collector version"
+    echo "auto-rescues the last pre-reboot snapshot into $CRASH_DIR on the next"
+    echo "boot, so crashes from here on will persist regardless of rotation."
+else
+    cap=$(grep -m1 '^# captured:' "$crash" | awk '{print $3}')
+    echo
+    printf '%sCRASH DUMP: %s%s\n' "$c_ok" "$crash" "$c_off"
+    if [ "$crash_rescued" -eq 1 ]; then
+        echo "size: $(stat -c %s "$crash") bytes   captured: ${cap:-?}   (rescued snapshot)"
+        echo "(auto-preserved last snapshot from before a prior reboot)"
+    else
+        echo "size: $(stat -c %s "$crash") bytes   captured: ${cap:-?}   mtime: $(date -d @"$crash_mtime")"
+        echo "(last periodic dump before the reboot — closest persisted snapshot to the freeze)"
+    fi
+
+    section "GPU state leading into the freeze (last 10 nvidia-smi samples from the dump)"
+    echo "fields: ts,name,temp,util.gpu,util.mem,mem.used,mem.total,power,clk.gr,clk.mem,pstate"
+    grep '# nvsmi:' "$crash" | tail -10 || echo "(no nvsmi samples in dump)"
+    echo
+    echo "READ: a drop from a busy P0 (high util/clocks/watts) to P8 idle (0% util,"
+    echo "single-digit watts) WHILE mem.used stays high = render pipeline stalled but"
+    echo "context still resident = the freeze moment. Cool temps + low power + VRAM"
+    echo "headroom here rules out thermal/power/OOM."
+
+    section "trigger events (!!) in the dump"
+    triggers=$(grep -E '!!' "$crash")
+    interesting=$(printf '%s\n' "$triggers" | grep -Ev 'STALL .*comm=(migration/|ksoftirqd/|kworker/|rcu_)' )
+    benign_n=$(printf '%s\n' "$triggers" | grep -Ec 'STALL .*comm=(migration/|ksoftirqd/|kworker/|rcu_)')
+    if [ -n "$interesting" ] && printf '%s' "$interesting" | grep -q .; then
+        echo "Noteworthy (non-kernel-thread) triggers:"
+        printf '%s\n' "$interesting"
+    else
+        echo "No noteworthy triggers — only benign kernel-thread scheduler noise."
+    fi
+    echo
+    echo "(+${benign_n} benign STALL lines on migration/ksoftirqd/kworker — normal under load.)"
+    if printf '%s' "$triggers" | grep -q 'GPU_IDLE_HANG'; then
+        echo "${c_ok}GPU_IDLE_HANG present -> the silent-hang heuristic caught it; see the"
+        echo "suspect-process section below for thread stacks at the moment of freeze.${c_off}"
+    fi
+
+    section "GPU / DRM / stall / OOM grep across the dump"
+    grep -E 'NVRM:|Xid|Flip event timeout|nvidia-drm|amdgpu|i915|gpu hang|drm:.*ERROR|soft lockup|rcu.*stall|hung_task|Out of memory|oom-kill' \
+        "$crash" | tail -40 || echo "(no GPU/stall/OOM lines in dump)"
+
+    # ---- stale-dmesg detector (the silent-hang tell) ----
+    section "dmesg-snapshot freshness check (the silent-hang tell)"
+    last_dline=$(awk '/=== dmesg/{f=1; next} f' "$crash" | grep -E '^\[' | tail -1)
+    dts=$(printf '%s' "$last_dline" | sed -n 's/^\[\([^]]*\)\].*/\1/p')
+    dts_epoch=$(date -d "$dts" +%s 2>/dev/null || echo "")
+    cap_epoch=""
+    if [ -n "${cap:-}" ]; then
+        cap_epoch=$(date -d "${cap:0:4}-${cap:4:2}-${cap:6:2} ${cap:9:2}:${cap:11:2}:${cap:13:2}" +%s 2>/dev/null || echo "")
+    fi
+    echo "dump captured at : ${cap:-?}"
+    echo "last dmesg line  : ${dts:-?}"
+    if [ -n "$dts_epoch" ] && [ -n "$cap_epoch" ]; then
+        gap=$(( cap_epoch - dts_epoch ))
+        echo "kernel-log silence before capture: ${gap}s"
+        if [ "$gap" -gt 120 ]; then
+            echo "${c_warn}>> SILENT HANG: the kernel logged nothing for ${gap}s before this dump."
+            echo "   The embedded dmesg is STALE and cannot contain the freeze cause."
+            echo "   The real window lives in journald (-b -1) below, and the culprit"
+            echo "   is a USERSPACE render/display deadlock, not a kernel GPU fault.${c_off}"
+        else
+            echo "Kernel was logging close to capture time — check the lines above for the fault."
+        fi
+    fi
+    echo
+    echo "embedded dmesg tail (frozen at capture time):"
+    awk '/=== dmesg/{f=1; next} f' "$crash" | tail -25
+
+    # ---- the post-dump gap: where a late error hides (journald only) ----
+    # Use the in-band capture time (correct even for a rescued copy, whose file
+    # mtime reflects the rescue, not the crash).
+    gap_start_epoch="$crash_mtime"
+    [ -n "${cap_epoch:-}" ] && gap_start_epoch="$cap_epoch"
+    if [ "$gap_start_epoch" -gt 0 ] 2>/dev/null && [ "$boot_epoch" -gt "$gap_start_epoch" ]; then
+        gs=$(date -d @"$gap_start_epoch" '+%Y-%m-%d %H:%M:%S')
+        ge=$(date -d @"$boot_epoch"  '+%Y-%m-%d %H:%M:%S')
+        section "prior-boot kernel log for the POST-DUMP GAP  ($gs -> $ge)"
+        echo "This is the window the dump's frozen dmesg could not see. A late Xid,"
+        echo "flip-timeout, or GPU reset here = kernel-side fault. Empty = silent hang."
+        echo "(assumes the crash was the immediately previous boot; check the dates.)"
+        journalctl -k -b -1 --since "$gs" --until "$ge" --no-pager 2>/dev/null \
+            || echo "(journalctl -b -1 unavailable — is persistent journald enabled?)"
+    fi
+
+    section "suspect process state captured in the dump (v3 collector)"
+    if grep -q 'suspect process state' "$crash"; then
+        awk '/=== suspect process state/{f=1} /=== dmesg/{f=0} f' "$crash"
+    else
+        echo "(none — this dump predates the v3 collector. Deploy the new collector so"
+        echo " the next hang captures game/compositor thread stacks automatically.)"
+    fi
+fi
+
+gpu_identity
+
+section "SysRq configuration"
+sq=$(cat /proc/sys/kernel/sysrq 2>/dev/null || echo "?")
+echo "kernel.sysrq = $sq  (1 = all enabled; 0 = disabled; bitmask: bit 8 = task dumps)"
+[ "$sq" = "1" ] || echo "${c_warn}Not fully enabled — you couldn't dump task stacks during a hang. Fix:"
+[ "$sq" = "1" ] || echo "  echo kernel.sysrq=1 | sudo tee /etc/sysctl.d/99-sysrq.conf && sudo sysctl --system${c_off}"
+
+section "what to do next"
+cat <<'NEXT'
+* If pstore had content        -> kernel panic; read the pstore files.
+* If a GPU/DRM/stall line above -> kernel-side fault; update the GPU driver,
+                                   note the Xid/timeout code.
+* If the dump was a SILENT HANG -> userspace render deadlock. Levers:
+     - update the NVIDIA driver (newest branch),
+     - swap the Proton version for the game,
+     - test exclusive-fullscreen vs borderless.
+* To catch the NEXT one with the actual cause attached:
+     - run `sudo gamecrash-evaluate --live` over SSH while it's frozen,
+     - and/or enable full SysRq (above) so +W/+T dump task stacks to the log.
+NEXT
+} | tee "$REPORT"
+
+# Bundle the report + a copy of the raw crash dump for sharing.
+if [ -n "$crash" ]; then cp -p "$crash" "$OUT/" 2>/dev/null; fi
+( cd "$(dirname "$OUT")" && tar czf "${OUT}.tar.gz" "$(basename "$OUT")" 2>/dev/null )
+
+echo
+echo "${c_ok}Saved:${c_off} $REPORT"
+[ -n "$crash" ] && echo "Raw crash dump copied alongside it."
+echo "Shareable bundle: ${OUT}.tar.gz"
+
+# --last is the same gathering but we hint it's the quick view
+if [ "$MODE" = last ]; then
+    echo
+    echo "(That was --last: the full post-mortem is identical but also pulls the"
+    echo " gap journal and process state. Run without --last for everything.)"
+fi

@@ -1,0 +1,58 @@
+[Unit]
+Description=Gamecrash low-level event tracer (bpftrace + ring buffer)
+Documentation=file:/usr/local/share/doc/gamecrash/README.md
+After=multi-user.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/gamecrash-collector
+
+# State directories — systemd creates these with the right ownership/mode
+# at every start, eliminating the symlink-prepositioning attack surface
+# that a manual `mkdir -p` in /dev/shm or /tmp would have.
+RuntimeDirectory=gamecrash
+RuntimeDirectoryMode=0700
+LogsDirectory=gamecrash
+LogsDirectoryMode=0700
+RuntimeDirectoryPreserve=no
+
+# Loading BPF programs requires CAP_BPF + CAP_SYS_ADMIN + CAP_PERFMON.
+# Easiest correct choice for a personal box is to just run as root.
+User=root
+Group=root
+
+# Hardening — defense in depth on top of running as root.
+# (Most are no-ops for a root service, but they limit the blast radius
+#  if the collector or bpftrace is ever compromised.)
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+ProtectHostname=yes
+ProtectClock=yes
+
+# Keep us out of the game's way
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+CPUSchedulingPolicy=batch
+
+Restart=on-failure
+RestartSec=5
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

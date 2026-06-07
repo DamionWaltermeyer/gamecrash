@@ -1,0 +1,1161 @@
+#!/usr/bin/env python3
+"""
+gamecrash-collector — runs bpftrace and maintains a rolling ring buffer
+in /run/gamecrash/. On NVIDIA hardware, also runs companion watchers.
+
+v3 additions (from diagnosing a silent nvidia-drm render hang):
+  - kernel_log_watcher now also catches DRM flip-timeouts ("Flip event
+    timeout on head N"), nvidia-drm/amdgpu/i915 *ERROR* lines, and kernel
+    stall watchdogs (soft lockup, RCU stall, hung_task) — not just NVRM Xid.
+  - nvidia-smi sampler gained a silent-hang heuristic: GPU idle (0% util,
+    single-digit watts) for several samples while a game still holds VRAM
+    fires GPU_IDLE_HANG. This catches userspace render/display deadlocks,
+    which log NOTHING to the kernel and previously slipped through.
+  - Graphics-hang triggers now capture the volatile userspace state
+    (per-thread wchan/stack of the game + compositor, full nvidia-smi -q),
+    the evidence a reboot otherwise destroys.
+
+Security model unchanged from v2: state dirs managed by systemd,
+secure_write_atomic for all output, file mode 0600, log rotation,
+allowlisted trigger labels.
+"""
+
+import collections
+import datetime
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+# ---- paths (managed by systemd RuntimeDirectory/LogsDirectory) ----
+RUNTIME_DIR        = Path("/run/gamecrash")
+LOG_DIR            = Path("/var/log/gamecrash")
+CRASH_DIR          = LOG_DIR / "crashes"   # rescued pre-reboot snapshots live here
+RING_PATH          = RUNTIME_DIR / "live.log"
+BPFTRACE_SCRIPT    = Path("/usr/local/bin/gamecrash-trace.bt")
+ACTIVE_BT_SCRIPT   = RUNTIME_DIR / "active-trace.bt"   # filtered for this kernel
+TRACING_EVENTS_DIR = Path("/sys/kernel/debug/tracing/events")
+KALLSYMS_PATH      = Path("/proc/kallsyms")
+
+# ---- config ----
+# RING_SIZE: how many recent event lines to hold in RAM. The ring is the whole
+#   point — a hard lockup gives no chance to write to disk, so we keep a large
+#   window live and flush it cheaply, then persist on a trigger.
+# RING_FLUSH_SEC: how often the RAM ring is mirrored to tmpfs (/run). Small so a
+#   recoverable hang (SysRq) loses at most ~2s of context; tmpfs makes it free.
+# TRIGGER_COOLDOWN: min seconds between *rate-limited* dumps, so a burst of
+#   triggers can't fill the disk. Periodics deliberately bypass this (below).
+# PERIODIC_SNAPSHOT: heartbeat dump interval — guarantees a recent on-disk
+#   baseline even when nothing trips a trigger (this is what caught the 18:56
+#   freeze, since a silent hang fires no trigger on its own).
+# DMESG_TAIL_LINES: how much kernel log to embed per dump.
+# NVIDIA_SAMPLE_SEC: nvidia-smi poll cadence (the GPU is opaque to eBPF, so we
+#   poll it from userspace instead).
+RING_SIZE         = 50_000
+RING_FLUSH_SEC    = 2
+TRIGGER_COOLDOWN  = 10
+PERIODIC_SNAPSHOT = 300
+DMESG_TAIL_LINES  = 500
+NVIDIA_SAMPLE_SEC = 30
+NVIDIA_TEMP_HOT_C = 90    # trigger GPU_HOT above this
+
+# Silent-hang heuristic. A userspace render/display deadlock (game render
+# thread, NVIDIA userspace driver, or the compositor) logs NOTHING to the
+# kernel: the GPU simply stops receiving work, drops to its idle P-state at
+# single-digit watts, yet the stuck process keeps its VRAM mapped. We detect
+# that exact shape so the next freeze fires an immediate dump with stacks
+# attached, instead of relying on the stale 5-minute periodic.
+GPU_IDLE_POWER_W = 25.0   # <= this draw with 0% util counts as "idle"
+GPU_IDLE_SAMPLES = 2      # consecutive idle samples before firing (~2x sample)
+GPU_VRAM_HELD_MB = 2500   # VRAM still mapped while idle => a client holds it
+
+# Log rotation
+MAX_DUMPS         = 200   # legacy/global cap (kept for reference; see below)
+# Periodic baselines and real trigger dumps are rotated SEPARATELY so routine
+# 5-minute periodics can never evict a rare, precious crash trigger.
+MAX_PERIODIC_DUMPS = 120  # ~10h of 5-min baselines; freely recycled
+MAX_PERIODIC_AGE_D = 7
+MAX_EVENT_DUMPS    = 300  # real triggers (GPU_*, DRM_*, OOM, …) — rare, kept long
+MAX_EVENT_AGE_DAYS = 90
+MAX_CRASH_DUMPS    = 50   # rescued last-before-reboot snapshots (crashes/ subdir)
+MAX_DUMP_AGE_DAYS = 30
+ROTATE_INTERVAL   = 600
+
+# Trigger labels allowlist
+KNOWN_TRIGGERS = {
+    "GPU_HANG", "GPU_RESET", "GPU_XID", "GPU_FATAL", "GPU_HOT",
+    "GPU_IDLE_HANG", "DRM_TIMEOUT", "DRM_ERROR",
+    "STALL", "SLOW_IO", "MEM_PRESSURE", "OOM_KILL", "WATCHDOG", "HUNG_TASK",
+}
+
+# Triggers that mean "the graphics stack is wedged". For these we ALSO grab the
+# volatile userspace state (per-thread wchan/stack of the game + compositor and
+# the full nvidia-smi -q) — the evidence that vanishes the moment the box
+# reboots, and the piece our 18:56 freeze post-mortem was missing.
+STACK_CAPTURE_TRIGGERS = {
+    "GPU_IDLE_HANG", "GPU_HANG", "GPU_RESET", "DRM_TIMEOUT", "DRM_ERROR",
+    "GPU_XID", "GPU_FATAL", "HUNG_TASK", "WATCHDOG",
+}
+
+# ---- state ----
+ring = collections.deque(maxlen=RING_SIZE)
+ring_lock = threading.Lock()
+last_trigger = 0.0
+trigger_lock = threading.Lock()
+stop_event = threading.Event()
+
+
+# ----------------------------------------------------------------------
+# Security helpers
+# ----------------------------------------------------------------------
+def verify_secure_dir(path: Path) -> None:
+    """WHAT: assert `path` is a real, root-owned, 0700 directory, or exit.
+    WHY: we run as root and write crash dumps that can contain sensitive
+    process/memory context. If an attacker pre-created the path as a symlink or
+    a world-accessible dir, our writes could clobber arbitrary files or leak
+    data. systemd's RuntimeDirectory=/LogsDirectory= create these correctly;
+    this is the belt-and-suspenders check that they weren't tampered with."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        sys.exit(f"FATAL: {path} does not exist (systemd should have created it)")
+    if not stat.S_ISDIR(st.st_mode):
+        sys.exit(f"FATAL: {path} is not a directory (possible symlink attack)")
+    if st.st_uid != 0:
+        sys.exit(f"FATAL: {path} not owned by root (uid={st.st_uid})")
+    if st.st_mode & 0o077:
+        sys.exit(f"FATAL: {path} accessible to non-root "
+                 f"(mode={oct(st.st_mode & 0o7777)}); expected 0700")
+
+
+def secure_write_atomic(path: Path, content: str, mode: int = 0o600) -> None:
+    """WHAT: write `content` to `path` atomically (temp file + rename) at `mode`.
+    WHY: two reasons. (1) Atomicity — a reader (or a crash mid-write) never sees
+    a half-written dump; rename() is atomic within a filesystem. (2) Safety —
+    mkstemp + fchmod sets 0600 on the fd *before* any data is written and before
+    the file is linked into place, so the dump is never briefly world-readable
+    and there's no predictable filename to pre-create or race."""
+    parent = path.parent
+    fd, tmp_name = tempfile.mkstemp(dir=parent, prefix=".gc-", suffix=".tmp")
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w") as f:
+            f.write(content)
+        os.rename(tmp_name, path)
+    except Exception:
+        try: os.unlink(tmp_name)
+        except OSError: pass
+        raise
+
+
+# ----------------------------------------------------------------------
+# bpftrace script filtering: remove probes whose targets don't exist
+# on this kernel/system so bpftrace doesn't bail at attach time.
+#
+# WHY THIS EXISTS: bpftrace aborts the ENTIRE script if any one probe targets a
+# tracepoint/kprobe that isn't present on the running kernel. The trace script
+# is intentionally vendor-neutral (it lists amdgpu, i915, and nvidia-drm hooks),
+# so on any given machine some probes won't resolve. Without this filter the
+# whole collector dies on startup on, e.g., an NVIDIA box that has no amdgpu
+# tracepoints. We pre-scan the kernel's capabilities and comment out the probes
+# it can't attach, keeping the rest.
+# ----------------------------------------------------------------------
+# Matches a probe declaration line and captures (indent, full-decl, target).
+_PROBE_DECL_RE = re.compile(
+    r'^(\s*)((?:tracepoint|kprobe|kretprobe):([\w:.*+]+))'
+)
+
+
+def _load_kallsyms() -> set:
+    """WHAT: return the set of kernel symbol names from /proc/kallsyms.
+    WHY: to check whether a kprobe target (a kernel function name) actually
+    exists before we ask bpftrace to attach to it. Reading kallsyms once and
+    testing membership is far cheaper than letting bpftrace fail and parsing the
+    error. Returns empty on failure, in which case we defer to bpftrace."""
+    syms = set()
+    try:
+        with KALLSYMS_PATH.open() as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 3:
+                    syms.add(parts[2])
+    except OSError:
+        pass
+    return syms
+
+
+def _probe_available(kind: str, target: str, kallsyms: set) -> bool:
+    """WHAT: True if this probe's target exists on the running kernel.
+    WHY: the gate used by filter_bpftrace_script to decide keep-vs-skip.
+    Tracepoints are verified against /sys/kernel/debug/tracing/events (the
+    canonical list, with wildcard support); kprobes against kallsyms. When we
+    genuinely can't tell (tracing dir unreadable, kallsyms empty, malformed
+    target) we return True and let bpftrace make the final call, so we err
+    toward keeping a probe rather than silently dropping useful coverage."""
+    if kind == "tracepoint":
+        try:
+            grp, name = target.split(":", 1)
+        except ValueError:
+            return True  # malformed; let bpftrace complain
+        # Wildcard: any matching event dir is enough
+        if "*" in name or "*" in grp:
+            try:
+                pattern = re.compile(
+                    "^" + grp.replace("*", ".*") + "$"
+                )
+                for sub in TRACING_EVENTS_DIR.iterdir():
+                    if pattern.match(sub.name):
+                        npat = re.compile("^" + name.replace("*", ".*") + "$")
+                        for ev in sub.iterdir():
+                            if npat.match(ev.name):
+                                return True
+                return False
+            except OSError:
+                return True  # tracing dir unreadable; defer to bpftrace
+        return (TRACING_EVENTS_DIR / grp / name).exists()
+
+    if kind in ("kprobe", "kretprobe"):
+        if not kallsyms:
+            return True  # can't check; defer to bpftrace
+        # Strip offsets / module suffixes: func+0x10, func [mod]
+        base = target.split("+")[0].split(" ")[0].strip()
+        if "*" in base:
+            pattern = re.compile("^" + base.replace("*", ".*") + "$")
+            return any(pattern.match(s) for s in kallsyms)
+        return base in kallsyms
+
+    return True
+
+
+def filter_bpftrace_script(text: str):
+    """WHAT: return (filtered_text, kept_probes, skipped_probes) — a copy of the
+    bpftrace script with unattachable probe blocks commented out, plus any map
+    references that those skipped blocks were the only writer of.
+
+    WHY: see the section header — one bad probe kills the whole script. Two
+    bugs from the field shaped this:
+      1. A probe block for a missing tracepoint/kprobe aborts attach, so we
+         detect and comment those blocks out (brace-counting to grab the whole
+         block, not just the declaration line).
+      2. bpftrace 0.14 then errors with 'Undefined map: @foo' if a later
+         BEGIN/END/interval block still references a map that only the
+         now-skipped block ever wrote to. So we do a second pass: any map
+         written *only* by skipped blocks is orphaned, and we comment out the
+         lines that reference it too.
+    The result is a script that attaches cleanly on whatever kernel we're on,
+    which is what lets one trace file serve AMD, Intel, and NVIDIA machines."""
+    kallsyms = _load_kallsyms()
+    lines = text.splitlines()
+    out = []
+    kept, skipped = [], []
+    skipped_writes = set()
+    kept_writes = set()
+
+    # A "write" to @map: assignment (= += -= *= /=) or increment/decrement.
+    writer_re = re.compile(
+        r'@(\w+)\s*(?:\[[^\]]*\])?\s*(?:[+\-*/]?=|\+\+|--)'
+    )
+    any_ref_re = re.compile(r'@(\w+)\b')
+
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m = _PROBE_DECL_RE.match(line)
+
+        if not m:
+            # Non-probe-block line (BEGIN/END/interval body, etc.):
+            # track any writes for orphan detection.
+            for w in writer_re.finditer(line):
+                kept_writes.add(w.group(1))
+            out.append(line)
+            i += 1
+            continue
+
+        decl = m.group(2)
+        kind, target = decl.split(":", 1)
+        available = _probe_available(kind, target, kallsyms)
+
+        # Collect the whole probe block: walk forward counting braces.
+        start = i
+        depth = 0
+        found_open = False
+        while i < len(lines):
+            cur = lines[i]
+            depth += cur.count('{') - cur.count('}')
+            if '{' in cur:
+                found_open = True
+            i += 1
+            if found_open and depth <= 0:
+                break
+        block_lines = lines[start:i]
+
+        # Identify what maps this block writes to
+        block_writes = set()
+        for bl in block_lines:
+            for w in writer_re.finditer(bl):
+                block_writes.add(w.group(1))
+
+        if available:
+            kept.append(decl)
+            kept_writes |= block_writes
+            out.extend(block_lines)
+        else:
+            skipped.append(decl)
+            skipped_writes |= block_writes
+            for bl in block_lines:
+                out.append(f"// AUTO-SKIPPED ({decl} unavailable): {bl}")
+
+    # Second pass: maps written only by skipped blocks are now orphaned.
+    # Comment out non-skipped lines that reference them so bpftrace 0.14
+    # doesn't fail with "Undefined map".
+    orphaned = skipped_writes - kept_writes
+    if orphaned:
+        for idx, line in enumerate(out):
+            if line.lstrip().startswith("//"):
+                continue   # already commented
+            refs = {m.group(1) for m in any_ref_re.finditer(line)}
+            hit = refs & orphaned
+            if hit:
+                out[idx] = (f"// AUTO-ORPHANED (@{','.join(sorted(hit))} "
+                            f"has no writer): {line}")
+
+    return "\n".join(out) + "\n", kept, skipped
+
+
+# ----------------------------------------------------------------------
+# Ring + rotation
+# ----------------------------------------------------------------------
+def append_ring(line: str):
+    """WHAT: thread-safe append of one event line to the in-RAM ring.
+    WHY: every source (bpftrace stdout, the kernel-log watcher, the nvidia-smi
+    sampler) funnels here, and the deque is fixed-size so memory is bounded — it
+    auto-evicts the oldest line. The lock serializes appends against the flusher
+    snapshotting the ring."""
+    with ring_lock:
+        ring.append(line)
+
+
+def flush_ring_to_runtime():
+    """WHAT: every RING_FLUSH_SEC, mirror the whole ring to /run/gamecrash/live.log.
+    WHY: the ring lives only in RAM, which is gone after a power cycle. Flushing
+    to tmpfs every couple of seconds means a *recoverable* hang (you SysRq-sync
+    and reboot, or kill the game) leaves an up-to-the-second copy on disk — and
+    tmpfs writes never touch the physical disk, so this is essentially free and
+    won't perturb the very latency we're trying to measure."""
+    while not stop_event.is_set():
+        stop_event.wait(RING_FLUSH_SEC)
+        if stop_event.is_set():
+            return
+        with ring_lock:
+            data = "\n".join(ring)
+        try:
+            secure_write_atomic(RING_PATH, data, mode=0o600)
+        except OSError as e:
+            print(f"# ring flush error: {e}", file=sys.stderr, flush=True)
+
+
+def _rotate_group(paths, max_count, max_age_days):
+    """WHAT: prune one set of dump files to at most max_count newest, then drop
+    anything older than max_age_days.
+    WHY: factored out so the three dump classes (periodic, event, rescued) can be
+    aged on independent policies — the whole point of the split is that routine
+    periodics can't crowd out rare crash evidence."""
+    paths = sorted(paths, key=lambda p: p.stat().st_mtime)
+    while len(paths) > max_count:
+        old = paths.pop(0)
+        try: old.unlink()
+        except OSError: pass
+    cutoff = time.time() - max_age_days * 86400
+    for d in paths:
+        try:
+            if d.stat().st_mtime < cutoff:
+                d.unlink()
+        except OSError:
+            pass
+
+
+def rotate_dumps():
+    """WHAT: rotate the dump directory, keeping periodic baselines, real trigger
+    dumps, and rescued snapshots under their own separate caps.
+    WHY: a single shared cap is what deleted the original crash evidence — 5-min
+    periodics hit the cap in ~16h and evicted the one trigger dump that mattered.
+    Splitting by filename suffix (`-periodic.log` vs everything else) keeps real
+    events for months while letting baselines recycle freely. crashes/ is a
+    subdir, so the non-recursive glob here never touches rescued snapshots except
+    via its own explicit, generous cap."""
+    try:
+        all_dumps = list(LOG_DIR.glob("*.log"))   # non-recursive: skips crashes/
+    except OSError:
+        return
+    periodic = [p for p in all_dumps if p.name.endswith("-periodic.log")]
+    events   = [p for p in all_dumps if not p.name.endswith("-periodic.log")]
+    # Routine baselines: short rolling window. Real triggers: kept many, long.
+    _rotate_group(periodic, MAX_PERIODIC_DUMPS, MAX_PERIODIC_AGE_D)
+    _rotate_group(events,   MAX_EVENT_DUMPS,    MAX_EVENT_AGE_DAYS)
+    try:
+        _rotate_group(list(CRASH_DIR.glob("*.log")),
+                      MAX_CRASH_DUMPS, MAX_EVENT_AGE_DAYS)
+    except OSError:
+        pass
+
+
+def _uptime_seconds() -> float:
+    """WHAT: seconds since boot, from /proc/uptime.
+    WHY: lets us compute the current boot's wall-clock start (now - uptime) so
+    rescue_last_pre_boot_dump can tell 'written during a previous boot' from
+    'written this boot' — purely by mtime, with no dependency on journald."""
+    with open("/proc/uptime") as f:
+        return float(f.read().split()[0])
+
+
+def rescue_last_pre_boot_dump():
+    """On startup, copy the newest dump written BEFORE the current boot into the
+    protected crashes/ dir. The last snapshot before a freeze is often a periodic
+    dump (a silent hang fires no trigger until it idles the GPU), and ordinary
+    rotation would otherwise evict it within hours — exactly how the original
+    crash dump was lost. This guarantees it survives."""
+    try:
+        boot_epoch = time.time() - _uptime_seconds()
+    except Exception:
+        return
+    try:
+        candidates = [(p, p.stat().st_mtime) for p in LOG_DIR.glob("*.log")]
+    except OSError:
+        return
+    # strictly from a previous boot (small margin to avoid clock fuzz)
+    pre = [(p, m) for p, m in candidates if m < boot_epoch - 5]
+    if not pre:
+        return
+    newest = max(pre, key=lambda t: t[1])[0]
+    dest = CRASH_DIR / f"preboot-{newest.name}"
+    try:
+        CRASH_DIR.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(CRASH_DIR, 0o700)
+    except OSError:
+        return
+    if dest.exists():
+        return
+    try:
+        data = newest.read_text()
+        secure_write_atomic(dest, data, mode=0o600)
+        print(f"# rescued last pre-boot snapshot → {dest}",
+              file=sys.stderr, flush=True)
+    except OSError as e:
+        print(f"# pre-boot rescue failed: {e}", file=sys.stderr, flush=True)
+
+
+def rotation_thread():
+    """WHAT: background loop that calls rotate_dumps() every ROTATE_INTERVAL.
+    WHY: keeps the dump directory bounded over long uptimes without blocking any
+    hot path; rotation is pure disk housekeeping so it lives off on its own
+    timer rather than running inline with a trigger."""
+    while not stop_event.is_set():
+        stop_event.wait(ROTATE_INTERVAL)
+        if stop_event.is_set():
+            return
+        rotate_dumps()
+
+
+# ----------------------------------------------------------------------
+# Trigger dump
+# ----------------------------------------------------------------------
+def _do_dump(reason: str):
+    """WHAT: write one crash/event dump to /var/log/gamecrash — the ring buffer
+    plus point-in-time system context (dmesg tail, PSI pressure, meminfo, and on
+    NVIDIA an nvidia-smi snapshot), and for graphics-hang triggers the stuck
+    processes' thread stacks.
+    WHY: the ring tells you what led up to the event; the appended context tells
+    you the machine's state at the moment it fired. The `reason`'s first word is
+    matched against STACK_CAPTURE_TRIGGERS to decide whether to pay for the heavy
+    capture (full nvidia-smi -q + per-thread wchan/stacks): cheap for routine
+    periodics, evidence-grade for an actual wedge. Runs in its own thread so a
+    slow capture never stalls the source that triggered it."""
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    # Sanitize the reason into the filename; the `-periodic` suffix is also what
+    # rotate_dumps keys on to separate baselines from real events.
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", reason)[:40] or "trigger"
+    out = LOG_DIR / f"{ts}-{safe}.log"
+
+    with ring_lock:
+        snapshot = list(ring)
+
+    try:
+        dmesg = subprocess.run(
+            ["dmesg", "-T", "--ctime"],
+            capture_output=True, text=True, timeout=5,
+        ).stdout
+        dmesg_tail = "\n".join(dmesg.splitlines()[-DMESG_TAIL_LINES:])
+    except Exception as e:
+        dmesg_tail = f"(dmesg failed: {e})"
+
+    def _read(p):
+        try:
+            return Path(p).read_text()
+        except OSError:
+            return "(unavailable)"
+
+    meminfo  = _read("/proc/meminfo")
+    loadavg  = _read("/proc/loadavg").strip()
+    pressure = (
+        f"cpu: {_read('/proc/pressure/cpu').strip()}\n"
+        f"mem: {_read('/proc/pressure/memory').strip()}\n"
+        f"io:  {_read('/proc/pressure/io').strip()}"
+    )
+
+    # Graphics-hang triggers get the heavy, evidence-grade capture.
+    base_reason = reason.split()[0] if reason else ""
+    want_stacks = base_reason in STACK_CAPTURE_TRIGGERS
+
+    # On NVIDIA, snapshot nvidia-smi at trigger time for richer context. For a
+    # graphics hang, use the full -q query (engine util, per-process memory,
+    # throttle reasons) instead of the one-line table.
+    nvsmi = ""
+    if shutil.which("nvidia-smi"):
+        try:
+            if want_stacks:
+                nvsmi = nvidia_smi_full()
+            else:
+                nvsmi = subprocess.run(
+                    ["nvidia-smi"], capture_output=True, text=True, timeout=5,
+                ).stdout
+        except Exception as e:
+            nvsmi = f"(nvidia-smi failed: {e})"
+
+    # For a graphics hang, capture the volatile userspace state of the game +
+    # compositor (per-thread wchan/stack) — the evidence a reboot destroys.
+    proc_state = ""
+    if want_stacks:
+        try:
+            proc_state = capture_process_state(find_suspect_pids())
+        except Exception as e:
+            proc_state = f"(process capture failed: {e})"
+
+    body = (
+        f"# trigger:  {reason}\n"
+        f"# captured: {ts}\n"
+        f"# loadavg:  {loadavg}\n\n"
+        "=== ring buffer ===\n"
+        + "\n".join(snapshot)
+        + "\n\n=== /proc/pressure ===\n" + pressure
+        + "\n\n=== /proc/meminfo ===\n" + meminfo
+    )
+    if nvsmi:
+        body += "\n=== nvidia-smi ===\n" + nvsmi
+    if proc_state:
+        body += ("\n=== suspect process state (game + compositor) ===\n"
+                 + proc_state)
+    body += "\n=== dmesg (tail) ===\n" + dmesg_tail + "\n"
+
+    try:
+        secure_write_atomic(out, body, mode=0o600)
+        print(f"# trigger dump → {out}", file=sys.stderr, flush=True)
+    except OSError as e:
+        print(f"# dump failed: {e}", file=sys.stderr, flush=True)
+
+
+def dump_trigger(reason: str, rate_limited: bool = True):
+    """WHAT: spawn a dump for `reason`, honoring the cooldown unless told not to.
+    WHY: the cooldown stops a storm of triggers (e.g. repeated scheduler stalls)
+    from filling the disk. But periodics call this with rate_limited=False: a
+    periodic must never *consume* the cooldown window, because if it did, a
+    periodic firing a few seconds before a freeze could swallow the real
+    GPU_IDLE_HANG dump. Returns False if suppressed by cooldown — the caller
+    (the sampler) uses that to know its dump didn't land and retry next sample."""
+    global last_trigger
+    if rate_limited:
+        with trigger_lock:
+            now = time.time()
+            if now - last_trigger < TRIGGER_COOLDOWN:
+                return False
+            last_trigger = now
+    threading.Thread(target=_do_dump, args=(reason,), daemon=True).start()
+    return True
+
+
+def periodic_snapshot():
+    """WHAT: every PERIODIC_SNAPSHOT seconds, write a baseline dump.
+    WHY: guarantees a recent on-disk snapshot even when nothing trips a trigger.
+    This is the safety net for hangs no detector sees coming — and is literally
+    the dump that captured the original silent freeze. It's also why the rescue
+    exists: the pre-freeze snapshot is usually one of these periodics."""
+    while not stop_event.is_set():
+        stop_event.wait(PERIODIC_SNAPSHOT)
+        if stop_event.is_set():
+            return
+        # Periodics are inherently rate-limited (every PERIODIC_SNAPSHOT secs)
+        # and must NOT consume the trigger cooldown, or a periodic firing right
+        # before a freeze could swallow the real GPU_IDLE_HANG dump.
+        dump_trigger("periodic", rate_limited=False)
+
+
+# ----------------------------------------------------------------------
+# Trigger parsing (from bpftrace stdout)
+# ----------------------------------------------------------------------
+def parse_trigger(line: str) -> str | None:
+    """WHAT: if a bpftrace stdout line starts with '!! LABEL' and LABEL is
+    allowlisted, return LABEL; else None.
+    WHY: bpftrace emits '!! STALL …', '!! SLOW_IO …', etc. when its in-kernel
+    thresholds fire. The KNOWN_TRIGGERS allowlist is a hardening measure — only
+    labels we defined can spawn a dump, so a malformed or injected trace line
+    can't drive arbitrary dump activity."""
+    m = re.match(r"^!! ([A-Z_]+)\b", line)
+    if not m:
+        return None
+    label = m.group(1)
+    if label not in KNOWN_TRIGGERS:
+        return None
+    return label
+
+
+# ----------------------------------------------------------------------
+# Process discovery + userspace state capture
+#
+# WHY THIS SECTION EXISTS: a silent render/display hang is a *userspace*
+# deadlock. The only way to name the culprit is to look at what the game and
+# compositor threads are actually blocked on at the moment of the freeze. eBPF
+# can't see into the proprietary NVIDIA userspace stack, so we read it straight
+# from /proc. This is the evidence a reboot destroys and the gap the original
+# post-mortem couldn't fill.
+# ----------------------------------------------------------------------
+def _env_patterns(var, defaults):
+    """WHAT: build a list of compiled, case-insensitive regexes from env var
+    `var` (comma-separated) or fall back to `defaults`.
+    WHY: lets the operator retune which processes count as 'the game' or 'the
+    compositor' for their own setup without editing code — bad patterns are
+    skipped with a warning rather than crashing the daemon."""
+    raw = os.environ.get(var, "").strip()
+    src = [p.strip() for p in raw.split(",") if p.strip()] if raw else list(defaults)
+    out = []
+    for p in src:
+        try:
+            out.append(re.compile(p, re.IGNORECASE))
+        except re.error:
+            print(f"# bad regex in {var}: {p!r}", file=sys.stderr, flush=True)
+    return out
+
+
+# Matched against "<comm> <cmdline>". Tune for your library without editing code:
+#   GAMECRASH_GAME_PATTERNS="Warhammer,Cyberpunk,My Game"
+# Defaults target the Proton/Wine/Steam stack (.exe under Wine, pressure-vessel
+# and SteamLaunch wrappers, gamescope) — the common shape of a Linux game.
+GAME_PATTERNS = _env_patterns("GAMECRASH_GAME_PATTERNS", [
+    r"\.exe(\b|$)", r"\bwine", r"proton", r"pressure-vessel",
+    r"SteamLaunch", r"steamapps", r"\bgamescope\b",
+])
+COMPOSITOR_PATTERNS = _env_patterns("GAMECRASH_COMPOSITOR_PATTERNS", [
+    r"cosmic-comp", r"cosmic-session", r"gnome-shell", r"\bkwin",
+    r"\bsway\b", r"Hyprland", r"mutter", r"\bXorg\b", r"Xwayland",
+    r"weston", r"wayfire",
+])
+# Never flag our own toolchain as a suspect (we'd always be "running").
+_SELF_EXCLUDE = re.compile(r"(gamecrash|bpftrace|journalctl|nvidia-smi)",
+                           re.IGNORECASE)
+
+
+def _proc_identity(pid: str):
+    """WHAT: return (comm, cmdline) for a pid, or (None, None) if it's gone.
+    WHY: comm is the short thread name; cmdline is the full launch string. We
+    match against both because a Wine game's comm may be a truncated window
+    title while its identifying path lives in the cmdline. Returning the raw
+    pair also lets callers cheaply detect kernel threads (empty cmdline)."""
+    try:
+        comm = (Path("/proc") / pid / "comm").read_text().strip()
+    except OSError:
+        return None, None
+    try:
+        raw = (Path("/proc") / pid / "cmdline").read_bytes()
+        cmdline = raw.replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+    except OSError:
+        cmdline = ""
+    return comm, cmdline
+
+
+def _match_pids(patterns):
+    """WHAT: scan /proc and return [(pid, comm), …] for processes whose
+    comm+cmdline matches any pattern (excluding our own toolchain).
+    WHY: the primitive behind find_game_pids/find_suspect_pids. Crucially it
+    skips processes with an empty cmdline — that's every kernel thread
+    (kworker, oom_reaper, migration/N), which can never be the stuck userspace
+    client and would otherwise be false positives (a real bug we hit: the
+    'reaper' pattern matching 'oom_reaper')."""
+    hits = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return hits
+    for pid in entries:
+        if not pid.isdigit():
+            continue
+        comm, cmdline = _proc_identity(pid)
+        if comm is None:
+            continue
+        if not cmdline:
+            continue  # kernel threads (kworker, oom_reaper, migration/N) have no cmdline
+        hay = f"{comm} {cmdline}"
+        if _SELF_EXCLUDE.search(hay):
+            continue
+        if any(p.search(hay) for p in patterns):
+            hits.append((pid, comm))
+    return hits
+
+
+def find_game_pids():
+    """WHAT: pids of running game processes (by GAME_PATTERNS).
+    WHY: used by the silent-hang heuristic to answer 'is a game even running?'
+    before treating an idle GPU as a hang — an idle GPU at the desktop is
+    normal, an idle GPU with a live game holding VRAM is the bug."""
+    return _match_pids(GAME_PATTERNS)
+
+
+def find_suspect_pids():
+    """WHAT: game processes plus the compositor, de-duplicated and capped at 12.
+    WHY: these are the layers that deadlock in a silent render/display hang, so
+    they're who we snapshot stacks for. The cap bounds dump size/time even if
+    the patterns match more broadly than expected on some setup."""
+    seen = {}
+    for pid, comm in find_game_pids() + _match_pids(COMPOSITOR_PATTERNS):
+        seen.setdefault(pid, comm)
+    return list(seen.items())[:12]
+
+
+def capture_process_state(pids) -> str:
+    """WHAT: snapshot the kernel-side state of the given stuck processes —
+    per-thread wchan (the symbol each thread is sleeping in) and the top stack
+    frames, plus a little /proc/.../status.
+    WHY: this is the single most valuable artifact for a silent hang and the
+    piece we previously lacked. wchan usually names the culprit outright —
+    dma_fence_wait_timeout means waiting on the GPU, futex_wait among the app's
+    own threads means an application/driver mutex deadlock. wchan stays readable
+    even when kptr_restrict blanks the full stack, so it's the reliable signal;
+    the stack frames are a bonus when available. Capped at 64 threads/6 frames
+    to keep the dump readable on thread-heavy games."""
+    if not pids:
+        return ("(no game/compositor process matched; set "
+                "GAMECRASH_GAME_PATTERNS to your title)\n")
+    chunks = []
+    for pid, comm in pids:
+        base = Path("/proc") / pid
+        chunks.append(f"\n--- pid {pid} ({comm}) ---")
+        try:
+            status = (base / "status").read_text()
+            keep = [ln for ln in status.splitlines()
+                    if ln.split(":", 1)[0] in (
+                        "State", "Threads", "VmRSS",
+                        "voluntary_ctxt_switches", "nonvoluntary_ctxt_switches")]
+            chunks.append("\n".join(keep))
+        except OSError:
+            chunks.append("(status unavailable; process may have exited)")
+            continue
+        comm2, cmdline = _proc_identity(pid)
+        if cmdline:
+            chunks.append(f"cmdline: {cmdline[:300]}")
+        try:
+            tids = sorted(os.listdir(base / "task"), key=lambda t: int(t))
+        except OSError:
+            tids = []
+        shown = tids[:64]
+        chunks.append(f"threads: {len(tids)} (showing {len(shown)}, "
+                      f"top 6 stack frames each)")
+        for tid in shown:
+            tbase = base / "task" / tid
+            try:
+                tcomm = (tbase / "comm").read_text().strip()
+            except OSError:
+                tcomm = "?"
+            try:
+                wchan = (tbase / "wchan").read_text().strip()
+            except OSError:
+                wchan = "?"
+            chunks.append(f"  [{tid}] {tcomm:<16.16} wchan={wchan}")
+            try:
+                stack = (tbase / "stack").read_text().strip()
+                for s in stack.splitlines()[:6]:
+                    chunks.append(f"      {s.strip()}")
+            except OSError:
+                chunks.append("      (stack unreadable: kptr_restrict / "
+                              "no CONFIG_STACKTRACE)")
+    return "\n".join(chunks) + "\n"
+
+
+def nvidia_smi_full() -> str:
+    """WHAT: the full `nvidia-smi -q` dump, or "" if nvidia-smi is absent.
+    WHY: the one-line CSV table is enough for the periodic baseline, but a real
+    graphics hang wants the verbose query — per-engine utilization, per-process
+    memory, and (critically) the throttle/clock-event reasons that say *why* the
+    GPU is in the state it's in. Used only on STACK_CAPTURE_TRIGGERS to keep
+    routine dumps cheap."""
+    if not shutil.which("nvidia-smi"):
+        return ""
+    try:
+        return subprocess.run(
+            ["nvidia-smi", "-q"], capture_output=True, text=True, timeout=8,
+        ).stdout
+    except Exception as e:
+        return f"(nvidia-smi -q failed: {e})"
+
+
+# ----------------------------------------------------------------------
+# NVIDIA companions
+# WHY: the GPU and its proprietary driver are opaque to eBPF, so the kernel-side
+# trace can't see them. These userspace watchers fill that blind spot — tailing
+# the kernel log for driver messages and polling nvidia-smi for state.
+# ----------------------------------------------------------------------
+def nvidia_present() -> bool:
+    """WHAT: True if the NVIDIA kernel driver is loaded.
+    WHY: gates the nvidia-smi sampler (and its silent-hang heuristic), which are
+    meaningless without the driver. The kernel-log watcher runs regardless,
+    since its DRM/stall patterns are vendor-neutral."""
+    return Path("/proc/driver/nvidia/version").exists() or \
+           Path("/sys/module/nvidia").exists()
+
+
+# NVRM Xid line format:
+#   NVRM: Xid (PCI:0000:01:00): 79, pid='<unknown>', name=<unknown>, GPU has fallen off the bus.
+# We capture the code and the human-readable tail.
+_XID_RE   = re.compile(r"NVRM:\s*Xid\s*\(([^)]+)\):\s*(\d+),?\s*(.*)")
+_FATAL_RE = re.compile(r"NVRM:.*("
+                       r"off the bus|"            # "fell off" / "fallen off"
+                       r"hardware error|"
+                       r"failed to initialize|"
+                       r"GPU lost|"
+                       r"RmInitAdapter failed|"
+                       r"Graphics Exception|"
+                       r"timeout waiting for RPC"
+                       r")",
+                       re.IGNORECASE)
+
+# DRM / display-pipeline errors. These are NOT "NVRM:" lines — they come from
+# the kernel DRM layer (nvidia-drm / amdgpu / i915) and include the
+# "Flip event timeout on head N" message that the NVRM-only watcher never saw,
+# leaving display-pipeline hangs to slip through to the stale periodic dump.
+_DRM_TIMEOUT_RE = re.compile(
+    r"(Flip event timeout|flip_done timed out|"
+    r"timed out waiting for (?:flip|vblank|fence|page flip)|"
+    r"\bgpu hang\b|ring .*timeout|reset begin)",
+    re.IGNORECASE)
+_DRM_ERROR_RE = re.compile(
+    r"(nvidia-drm.*(?:error|failed|timeout)|"
+    r"\[drm[:\]].*\*?ERROR\*?|"
+    r"amdgpu.*(?:\*ERROR\*|ring .*timeout|GPU reset)|"
+    r"i915.*(?:GPU HANG|reset))",
+    re.IGNORECASE)
+
+# Kernel-side stall watchdogs. Their PRESENCE points at a kernel/driver hang;
+# their ABSENCE (as in the silent 18:56 freeze) points at a pure userspace
+# deadlock. Either way we want a dump with stacks.
+_KERN_STALL_RE = re.compile(
+    r"(BUG: soft lockup|BUG: workqueue lockup|"
+    r"\brcu[_:].*stall|detected stalls? on CPU|"
+    r"INFO: task .* blocked for more than|hung_task|"
+    r"watchdog: BUG)",
+    re.IGNORECASE)
+
+
+def nvidia_xid_watcher():
+    """Back-compat alias; real work is in kernel_log_watcher()."""
+    return kernel_log_watcher()
+
+
+def kernel_log_watcher():
+    """Tail the kernel log and fire triggers on GPU and kernel-stall events.
+
+    Vendor-neutral and always running. Matches, in order:
+      - NVRM Xid lines                         -> GPU_XID
+      - other fatal NVRM messages              -> GPU_FATAL
+      - DRM flip-timeouts (nvidia-drm/amdgpu)  -> DRM_TIMEOUT
+      - DRM *ERROR* lines                      -> DRM_ERROR
+      - kernel stall watchdogs / hung tasks    -> HUNG_TASK / WATCHDOG
+    """
+    try:
+        proc = subprocess.Popen(
+            ["journalctl", "-k", "-f", "-n", "0", "--no-pager",
+             "--output=short-iso"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True, bufsize=1,
+        )
+    except (FileNotFoundError, OSError) as e:
+        print(f"# kernel_log_watcher: cannot start journalctl: {e}",
+              file=sys.stderr, flush=True)
+        return
+
+    print("# kernel_log_watcher: tailing kernel log "
+          "(NVRM Xid, DRM timeouts, kernel stalls)",
+          file=sys.stderr, flush=True)
+
+    try:
+        for line in proc.stdout:
+            if stop_event.is_set():
+                break
+            line = line.rstrip("\n")
+
+            m = _XID_RE.search(line)
+            if m:
+                pci, code, detail = m.group(1), m.group(2), m.group(3).strip()
+                append_ring(f"!! GPU_XID code={code} pci={pci} "
+                            f"detail={detail[:200]!r}")
+                dump_trigger("GPU_XID")
+                continue
+
+            if _FATAL_RE.search(line):
+                append_ring(f"!! GPU_FATAL {line[-300:]}")
+                dump_trigger("GPU_FATAL")
+                continue
+
+            if _DRM_TIMEOUT_RE.search(line):
+                append_ring(f"!! DRM_TIMEOUT {line[-300:]}")
+                dump_trigger("DRM_TIMEOUT")
+                continue
+
+            if _DRM_ERROR_RE.search(line):
+                append_ring(f"!! DRM_ERROR {line[-300:]}")
+                dump_trigger("DRM_ERROR")
+                continue
+
+            if _KERN_STALL_RE.search(line):
+                low = line.lower()
+                label = ("HUNG_TASK"
+                         if ("blocked for more than" in low or "hung_task" in low)
+                         else "WATCHDOG")
+                append_ring(f"!! {label} {line[-300:]}")
+                dump_trigger(label)
+    finally:
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except Exception:
+            try: proc.kill()
+            except Exception: pass
+
+
+# nvidia-smi query — the fields we ask for. Some throttle-reason fields
+# vary by driver version; we ask for the broadly-supported subset.
+_NVSMI_QUERY = (
+    "timestamp,name,temperature.gpu,utilization.gpu,utilization.memory,"
+    "memory.used,memory.total,power.draw,clocks.gr,clocks.mem,pstate"
+)
+
+
+def nvidia_state_sampler():
+    """Sample nvidia-smi every NVIDIA_SAMPLE_SEC into the ring. Fires:
+      - GPU_HOT       when temperature crosses the threshold
+      - GPU_IDLE_HANG when the GPU sits idle (0% util, single-digit watts) for
+                      GPU_IDLE_SAMPLES consecutive samples WHILE a game process
+                      is alive and still holding >= GPU_VRAM_HELD_MB of VRAM.
+                      That is the signature of a userspace render/display
+                      deadlock, which logs nothing to the kernel. Fires once
+                      per idle episode (re-arms when the GPU goes active again)."""
+    if not shutil.which("nvidia-smi"):
+        return
+    print("# nvidia_state_sampler: starting (with silent-hang heuristic)",
+          file=sys.stderr, flush=True)
+
+    idle_streak = 0
+    idle_hang_fired = False
+
+    while not stop_event.is_set():
+        stop_event.wait(NVIDIA_SAMPLE_SEC)
+        if stop_event.is_set():
+            return
+        try:
+            r = subprocess.run(
+                ["nvidia-smi",
+                 f"--query-gpu={_NVSMI_QUERY}",
+                 "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=5,
+            )
+            out = r.stdout.strip()
+        except Exception as e:
+            append_ring(f"# nvidia-smi failed: {e}")
+            continue
+
+        if not out:
+            continue
+
+        for row in out.splitlines():
+            append_ring(f"# nvsmi: {row}")
+            # CSV: ts,name,temp,util.gpu,util.mem,mem.used,mem.total,
+            #      power,clk.gr,clk.mem,pstate
+            fields = [f.strip() for f in row.split(",")]
+
+            def _num(i):
+                try:
+                    return float(fields[i])
+                except (ValueError, IndexError):
+                    return None
+
+            temp     = _num(2)
+            util_gpu = _num(3)
+            mem_used = _num(5)
+            power    = _num(7)
+            pstate   = fields[10] if len(fields) > 10 else "?"
+
+            if temp is not None and temp >= NVIDIA_TEMP_HOT_C:
+                append_ring(f"!! GPU_HOT temp={temp}C row={row!r}")
+                dump_trigger("GPU_HOT")
+
+            # ---- silent-hang heuristic ----
+            is_idle = (util_gpu == 0.0
+                       and power is not None and power <= GPU_IDLE_POWER_W)
+            vram_held = (mem_used is not None and mem_used >= GPU_VRAM_HELD_MB)
+
+            if is_idle and vram_held:
+                idle_streak += 1
+                if idle_streak >= GPU_IDLE_SAMPLES and not idle_hang_fired:
+                    games = find_game_pids()
+                    if games:
+                        names = ", ".join(f"{c}({p})" for p, c in games[:4])
+                        append_ring(
+                            f"!! GPU_IDLE_HANG gpu idle {idle_streak} samples "
+                            f"(util=0 power={power}W pstate={pstate}) but "
+                            f"{int(mem_used)}MB VRAM held; alive: {names}")
+                        if dump_trigger("GPU_IDLE_HANG"):
+                            idle_hang_fired = True
+            else:
+                # GPU active again, or VRAM freed (clean exit) — re-arm.
+                idle_streak = 0
+                idle_hang_fired = False
+
+
+# ----------------------------------------------------------------------
+# bpftrace stderr drainer — surface errors to journal
+# ----------------------------------------------------------------------
+def drain_bpftrace_stderr(stderr_pipe):
+    """WHAT: continuously read bpftrace's stderr, echo it to our stderr (the
+    journal) and into the ring.
+    WHY: bpftrace writes attach errors and warnings to stderr. Without actively
+    draining it, those messages are invisible (and a full pipe can even block
+    bpftrace). This is how a probe problem becomes diagnosable after the fact
+    instead of a silent 'the tracer just isn't producing anything'."""
+    try:
+        for line in stderr_pipe:
+            line = line.rstrip("\n")
+            # Both echo to journal and add to ring
+            print(f"bpftrace: {line}", file=sys.stderr, flush=True)
+            append_ring(f"# bpftrace-stderr: {line}")
+    except Exception:
+        pass
+
+
+# ----------------------------------------------------------------------
+# Signals + main
+# ----------------------------------------------------------------------
+def handle_signal(signum, frame):
+    """WHAT: on SIGTERM/SIGINT, set the stop_event.
+    WHY: every worker loop waits on stop_event, so setting it once unblocks them
+    all for a clean, prompt shutdown when systemd stops the service — no hard
+    kill, no half-written dump."""
+    stop_event.set()
+
+
+def main():
+    """WHAT: wire everything together — verify the state dirs, install signal
+    handlers, rescue the last pre-boot dump, start the worker threads (ring
+    flush, periodic, rotation, kernel-log watcher, and nvidia sampler if
+    present), filter the bpftrace script for this kernel, then run bpftrace and
+    feed its stdout into the ring/trigger pipeline until told to stop.
+    WHY: this is the orchestration. Order matters: dirs are verified before we
+    write anything; the pre-boot rescue runs before rotation can delete the
+    very evidence it's saving; the bpftrace script is filtered before launch so
+    a missing probe can't take the whole service down."""
+    if not BPFTRACE_SCRIPT.exists():
+        sys.exit(f"missing {BPFTRACE_SCRIPT}")
+
+    verify_secure_dir(RUNTIME_DIR)
+    verify_secure_dir(LOG_DIR)
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    threading.Thread(target=flush_ring_to_runtime, daemon=True).start()
+    threading.Thread(target=periodic_snapshot,     daemon=True).start()
+    threading.Thread(target=rotation_thread,       daemon=True).start()
+
+    # The kernel-log watcher is vendor-neutral (NVRM Xid, DRM flip-timeouts,
+    # kernel stalls) and always runs.
+    threading.Thread(target=kernel_log_watcher, daemon=True).start()
+
+    if nvidia_present():
+        print("# nvidia driver detected; starting nvidia-smi sampler "
+              "(silent-hang heuristic enabled)", file=sys.stderr, flush=True)
+        threading.Thread(target=nvidia_state_sampler, daemon=True).start()
+    else:
+        print("# nvidia driver not detected; skipping nvidia-smi sampler",
+              file=sys.stderr, flush=True)
+
+    # Before any rotation runs, preserve the last dump from the previous boot —
+    # the snapshot closest to a freeze, which is what we want most after a crash.
+    rescue_last_pre_boot_dump()
+    rotate_dumps()
+
+    # Pre-flight: filter the bpftrace script against the running kernel
+    # so missing tracepoints / kprobes don't take the whole service down.
+    try:
+        bt_text = BPFTRACE_SCRIPT.read_text()
+    except OSError as e:
+        sys.exit(f"FATAL: cannot read {BPFTRACE_SCRIPT}: {e}")
+
+    filtered, kept, skipped = filter_bpftrace_script(bt_text)
+    try:
+        secure_write_atomic(ACTIVE_BT_SCRIPT, filtered, mode=0o600)
+    except OSError as e:
+        sys.exit(f"FATAL: cannot write {ACTIVE_BT_SCRIPT}: {e}")
+
+    print(f"# bpftrace probes kept: {len(kept)}, skipped: {len(skipped)}",
+          file=sys.stderr, flush=True)
+    if skipped:
+        for s in skipped:
+            print(f"#   skipped (target not on this kernel): {s}",
+                  file=sys.stderr, flush=True)
+
+    print(f"# gamecrash-collector starting; bpftrace={ACTIVE_BT_SCRIPT}",
+          file=sys.stderr, flush=True)
+
+    proc = subprocess.Popen(
+        ["bpftrace", str(ACTIVE_BT_SCRIPT)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+
+    # Drain bpftrace stderr in a background thread so errors surface to
+    # journal and aren't lost when the runtime dir is wiped.
+    threading.Thread(
+        target=drain_bpftrace_stderr,
+        args=(proc.stderr,),
+        daemon=True,
+    ).start()
+
+    try:
+        for line in proc.stdout:
+            if stop_event.is_set():
+                break
+            line = line.rstrip("\n")
+            append_ring(line)
+            label = parse_trigger(line)
+            if label:
+                dump_trigger(label)
+    finally:
+        stop_event.set()
+        rc = proc.poll()
+        if rc is not None and rc != 0:
+            print(f"# bpftrace exited with status {rc} — see bpftrace: lines above",
+                  file=sys.stderr, flush=True)
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:
+            try: proc.kill()
+            except Exception: pass
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,143 @@
+#!/usr/bin/env bpftrace
+/*
+ * gamecrash-trace.bt — low-overhead crash precursor instrumentation
+ *
+ * Vendor-neutral edition. All probes here are universal to mainline
+ * Linux and do not depend on any specific GPU driver being loaded.
+ *
+ * GPU-vendor-specific telemetry is handled outside bpftrace:
+ *   - NVIDIA proprietary driver:  journalctl -k -f | NVRM Xid watcher
+ *     (handled by gamecrash-collector when nvidia is detected)
+ *   - AMD (amdgpu):  re-add the amdgpu kprobes below if and only if
+ *     amdgpu is loaded; otherwise bpftrace exits during attach.
+ *       kprobe:amdgpu_job_timedout { ... }
+ *       kprobe:amdgpu_device_gpu_recover { ... }
+ */
+
+/* WHY a baseline timestamp: snapshots below are labelled with seconds since
+ * start, so you can place an event on the session timeline at a glance. */
+BEGIN {
+    printf("# gamecrash-trace started %s\n", strftime("%F %T", nsecs));
+    @t0 = nsecs;
+}
+
+/* GPU — vendor-neutral DRM scheduler submission counter.
+ * WHAT: counts render-job submissions per process via the DRM scheduler
+ *   tracepoint (works for amdgpu/i915/any DRM-sched driver).
+ * WHY: a healthy game submits jobs continuously; submissions falling to zero
+ *   while the game is alive is the kernel-visible signature of a render stall.
+ *   NOTE: the NVIDIA proprietary driver does NOT use drm_sched, so on NVIDIA
+ *   this stays quiet and the userspace nvidia-smi heuristic carries the load. */
+tracepoint:drm:drm_sched_job {
+    @drm_jobs[comm] = count();
+}
+
+/* Memory — direct-reclaim entries.
+ * WHAT/WHY: direct reclaim means an allocation had to free memory synchronously
+ *   before it could proceed — a latency spike and a classic precursor to the
+ *   stalls/OOM that can take a session down. Counting it per process shows who
+ *   is under memory pressure. */
+tracepoint:vmscan:mm_vmscan_direct_reclaim_begin {
+    @reclaim[comm] = count();
+}
+
+/* WHAT: emit a trigger the instant the OOM killer selects a victim.
+ * WHY: an OOM kill of the game (or the compositor) is an immediate, definitive
+ *   crash cause — we want it as a first-class '!!' event, not buried in dmesg. */
+tracepoint:oom:mark_victim {
+    time("%H:%M:%S ");
+    printf("!! OOM_KILL pid=%d\n", args->pid);
+}
+
+/* WHAT/WHY: per-process userspace page-fault counts — a cheap proxy for memory
+ *   churn / thrashing. Useful context alongside reclaim when judging whether a
+ *   freeze was memory-driven. */
+tracepoint:exceptions:page_fault_user {
+    @user_faults[comm] = count();
+}
+
+/* Scheduler — runqueue latency (this is what "stutter" actually is).
+ * WHAT: record each task's wakeup time, and on context-switch measure how long
+ *   it waited to get on a CPU; histogram it and emit '!! STALL' past 50ms.
+ * WHY: runqueue latency is the difference between "ready to run" and "running".
+ *   Big spikes are felt as input lag and frame hitches; sustained spikes can
+ *   accompany a wedge. The histogram gives the distribution; the threshold
+ *   surfaces the outliers as discrete events. */
+tracepoint:sched:sched_wakeup {
+    @wake[args->pid] = nsecs;
+}
+
+tracepoint:sched:sched_wakeup_new {
+    @wake[args->pid] = nsecs;
+}
+
+tracepoint:sched:sched_switch
+/@wake[args->next_pid]/
+{
+    $delta_us = (nsecs - @wake[args->next_pid]) / 1000;
+    @runqlat_us = hist($delta_us);
+    if ($delta_us > 50000) {
+        time("%H:%M:%S ");
+        printf("!! STALL runq=%dms pid=%d comm=%s\n",
+               $delta_us / 1000, args->next_pid, args->next_comm);
+    }
+    delete(@wake[args->next_pid]);
+}
+
+/* Block I/O latency.
+ * WHAT: time each block request from issue to completion; histogram it and emit
+ *   '!! SLOW_IO' past 250ms.
+ * WHY: a stalled disk (or a saturated queue) can freeze a game that's streaming
+ *   assets, and a multi-hundred-ms I/O is well outside normal NVMe/SSD range —
+ *   worth flagging as a possible freeze contributor. */
+tracepoint:block:block_rq_issue {
+    @io_start[args->dev, args->sector] = nsecs;
+}
+
+tracepoint:block:block_rq_complete
+/@io_start[args->dev, args->sector]/
+{
+    $delta_us = (nsecs - @io_start[args->dev, args->sector]) / 1000;
+    @iolat_us = hist($delta_us);
+    if ($delta_us > 250000) {
+        time("%H:%M:%S ");
+        printf("!! SLOW_IO %dms dev=%d\n", $delta_us / 1000, args->dev);
+    }
+    delete(@io_start[args->dev, args->sector]);
+}
+
+/* Process death — catch the actual crash moment.
+ * WHAT/WHY: log exits of real-time / high-priority tasks (prio < 100). Games and
+ *   compositors often run threads at elevated priority, so this catches the
+ *   moment one actually dies (vs merely hanging), distinguishing a crash from a
+ *   freeze. */
+tracepoint:sched:sched_process_exit {
+    if (args->prio < 100) {
+        time("%H:%M:%S ");
+        printf("EXIT pid=%d comm=%s prio=%d\n",
+               args->pid, args->comm, args->prio);
+    }
+}
+
+/* Periodic histogram dump.
+ * WHAT: every 15s, print and then clear the accumulated histograms/counters.
+ * WHY: print-then-clear gives a rolling per-interval view (not an
+ *   ever-growing total), so each snapshot reflects just the last 15s — and the
+ *   collector's ring captures these lines, so the pre-crash window is on disk. */
+interval:s:15 {
+    printf("\n# snapshot t=+%ds\n", (nsecs - @t0) / 1000000000);
+    print(@runqlat_us);
+    print(@iolat_us);
+    print(@reclaim);
+    print(@drm_jobs);
+    print(@user_faults);
+    clear(@runqlat_us);
+    clear(@iolat_us);
+    clear(@reclaim);
+    clear(@drm_jobs);
+    clear(@user_faults);
+}
+
+END {
+    printf("# gamecrash-trace ended\n");
+}
